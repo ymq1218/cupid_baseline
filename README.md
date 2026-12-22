@@ -54,7 +54,9 @@ python -X utf8 -m unittest discover -s tests -v
 
 在 .env 填入 LLM_API_KEY。可用进程变量 CUPID_API_KEY 临时覆盖。默认网关为 https://api.agicto.cn/v1，LLM_PROTOCOL=messages 使用 /messages。OpenAI 兼容网关可设为 chat。网关会接收选中样本的历史、当前请求和评分阶段的参考内容。首次使用嵌入模型时需要下载权重，已有本地缓存可设置 HF_HUB_OFFLINE=1。数据路径 CUPID_DATA 相对项目根目录解析，命令行 `--data` 可直接指定 JSONL。
 
-如缺少数据，使用 [Kim 等人的 CUPID 测试集](https://huggingface.co/datasets/kixlab/CUPID)（CC BY 4.0）。转换脚本会校验固定版本的 SHA-256。
+仓库已包含完整的 CUPID 测试集 `data/cupid.jsonl`，共 756 条样本。克隆后默认可直接读取，无需额外下载或安装 DuckDB。数据来源、版本、许可和校验值见 [数据说明](data/README.md)。
+
+如需重新下载并转换，使用 [Kim 等人的 CUPID 测试集](https://huggingface.co/datasets/kixlab/CUPID)（CC BY 4.0）。转换脚本会校验固定版本的 SHA-256。
 
 ~~~powershell
 python -m pip install duckdb
@@ -68,4 +70,4 @@ python benchmarks/cupid/prepare.py data/test.parquet data/cupid.jsonl
 - `benchmarks/<名称>/` 实现 sample、inputs、predict、score、summarize，负责数据、任务提示和指标。
 - `baselines/<名称>/` 实现 prepare 和 retrieve，负责记忆构建与检索。当前 CUPID 渲染器读取 recent、recalled 两组对话页，以及可选的 profile、user_knowledge 和 assistant_knowledge。
 - 在 run.py 的 BENCHMARKS 或 BASELINES 字典注册模块路径。共用模型请求、缓存与存储逻辑位于 core/client.py。默认输出按 benchmark 分目录。
-- Git 忽略本机 .env、data 和 results。自定义输出目录建议放在 results 下，避免提交模型回复。
+- Git 跟踪 CUPID 测试集和数据说明，忽略本机 .env、其他临时数据及 results。自定义输出目录建议放在 results 下，避免提交模型回复。
