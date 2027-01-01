@@ -1,0 +1,202 @@
+# Adapted from AgenticMemory memory_layer_robust.py. See LICENSE.
+import logging
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from .llm_text_parsers import (
+    ANALYZE_CONTENT_PROMPT,
+    EVOLUTION_DECISION_PROMPT,
+    STRENGTHEN_DETAILS_PROMPT,
+    UPDATE_NEIGHBORS_PROMPT,
+    FOCUSED_KEYWORDS_PROMPT,
+    parse_analyze_content,
+    parse_evolution_decision,
+    parse_strengthen_details,
+    parse_update_neighbors,
+    validate_analysis_result,
+)
+
+logger = logging.getLogger("amem_robust")
+
+
+class RobustMemoryNote:
+    """Memory note that uses plain-text LLM calls for metadata extraction."""
+
+    def __init__(self,
+                 content: str,
+                 id: Optional[str] = None,
+                 keywords: Optional[List[str]] = None,
+                 links: Optional[Dict] = None,
+                 importance_score: Optional[float] = None,
+                 retrieval_count: Optional[int] = None,
+                 timestamp: Optional[str] = None,
+                 last_accessed: Optional[str] = None,
+                 context: Optional[str] = None,
+                 evolution_history: Optional[List] = None,
+                 category: Optional[str] = None,
+                 tags: Optional[List[str]] = None,
+                 llm_controller=None):
+
+        self.content = content
+
+        if llm_controller and any(p is None for p in [keywords, context, category, tags]):
+            analysis = self.analyze_content(content, llm_controller)
+            logger.debug("analysis result: %s", analysis)
+            keywords = keywords or analysis["keywords"]
+            context = context or analysis["context"]
+            tags = tags or analysis["tags"]
+
+        self.id = id or str(uuid.uuid4())
+        self.keywords = keywords or []
+        self.links = links or []
+        self.importance_score = importance_score or 1.0
+        self.retrieval_count = retrieval_count or 0
+        current_time = datetime.now().strftime("%Y%m%d%H%M")
+        self.timestamp = timestamp or current_time
+        self.last_accessed = last_accessed or current_time
+
+        self.context = context or "General"
+        if isinstance(self.context, list):
+            self.context = " ".join(self.context)
+
+        self.evolution_history = evolution_history or []
+        self.category = category or "Uncategorized"
+        self.tags = tags or []
+
+    @staticmethod
+    def analyze_content(content: str, llm_controller) -> Dict:
+        """Analyze content using plain-text prompt + section-marker parsing."""
+        prompt = ANALYZE_CONTENT_PROMPT.format(content=content)
+        response = llm_controller.llm.get_completion(prompt)
+        analysis = parse_analyze_content(response, content)
+        # If keywords still empty after parsing, try focused retry
+        if not analysis["keywords"]:
+            logger.info("Keywords empty after initial parse — retrying with focused prompt")
+            retry_prompt = FOCUSED_KEYWORDS_PROMPT.format(content=content)
+            retry_response = llm_controller.llm.get_completion(retry_prompt, temperature=0.3)
+            from .llm_text_parsers import _parse_list_items
+            analysis["keywords"] = _parse_list_items(retry_response)
+        # Final validation
+        analysis = validate_analysis_result(analysis, content)
+        return analysis
+
+
+# ---------------------------------------------------------------------------
+# RobustAgenticMemorySystem
+# ---------------------------------------------------------------------------
+
+class RobustAgenticMemorySystem:
+    """Memory management system using plain-text LLM calls (no JSON schema)."""
+
+    def __init__(self, retriever, llm_controller):
+        self.memories = {}
+        self.retriever = retriever
+        self.llm_controller = llm_controller
+        self.evo_cnt = 0
+
+    def add_note(self, content: str, time: str = None, **kwargs) -> str:
+        """Add a new memory note."""
+        note = RobustMemoryNote(
+            content=content,
+            llm_controller=self.llm_controller,
+            timestamp=time,
+            **kwargs,
+        )
+        evo_label, note = self.process_memory(note)
+        self.memories[note.id] = note
+        self.retriever.add_documents([
+            "content:" + note.content +
+            " context:" + note.context +
+            " keywords: " + ", ".join(note.keywords) +
+            " tags: " + ", ".join(note.tags)
+        ])
+        if evo_label:
+            self.evo_cnt += 1
+        return note.id
+
+    def find_related_memories(self, query: str, k: int = 5) -> tuple:
+        """Find related memories using embedding retrieval."""
+        if not self.memories:
+            return "", []
+
+        indices = self.retriever.search(query, k)
+        all_memories = list(self.memories.values())
+        memory_str = ""
+        for i in indices:
+            memory_str += (
+                "memory index:" + str(i) +
+                "\t talk start time:" + all_memories[i].timestamp +
+                "\t memory content: " + all_memories[i].content +
+                "\t memory context: " + all_memories[i].context +
+                "\t memory keywords: " + str(all_memories[i].keywords) +
+                "\t memory tags: " + str(all_memories[i].tags) + "\n"
+            )
+        return memory_str, indices
+
+    def process_memory(self, note: RobustMemoryNote) -> tuple:
+        """Process a memory note for evolution using plain-text LLM calls.
+
+        Uses up to 3 sequential calls (conditional):
+          1. Evolution decision
+          2. Strengthen details (skip if no strengthen)
+          3. Update neighbors (skip if no update)
+        """
+        neighbor_memory, indices = self.find_related_memories(note.content, k=5)
+
+        if len(indices) == 0:
+            return False, note
+
+        # ---- Call 1: Evolution decision ----
+        decision_prompt = EVOLUTION_DECISION_PROMPT.format(
+            context=note.context,
+            content=note.content,
+            keywords=note.keywords,
+            nearest_neighbors_memories=neighbor_memory,
+        )
+        decision_response = self.llm_controller.llm.get_completion(decision_prompt)
+        decision = parse_evolution_decision(decision_response)
+        logger.debug("Evolution decision: %s", decision)
+        if decision["decision"] == "NO_EVOLUTION":
+            return False, note
+        should_strengthen = decision["decision"] in ("STRENGTHEN", "STRENGTHEN_AND_UPDATE")
+        should_update = decision["decision"] in ("UPDATE_NEIGHBOR", "STRENGTHEN_AND_UPDATE")
+        # ---- Call 2: Strengthen details (conditional) ----
+        if should_strengthen:
+            strengthen_prompt = STRENGTHEN_DETAILS_PROMPT.format(
+                content=note.content,
+                keywords=note.keywords,
+                nearest_neighbors_memories=neighbor_memory,
+            )
+            strengthen_response = self.llm_controller.llm.get_completion(strengthen_prompt)
+            strengthen = parse_strengthen_details(strengthen_response)
+            logger.debug("Strengthen details: %s", strengthen)
+            note.links.extend(strengthen["connections"])
+            if strengthen["tags"]:
+                note.tags = strengthen["tags"]
+        # ---- Call 3: Update neighbors (conditional) ----
+        if should_update:
+            update_prompt = UPDATE_NEIGHBORS_PROMPT.format(
+                content=note.content,
+                context=note.context,
+                nearest_neighbors_memories=neighbor_memory,
+                max_neighbor_idx=len(indices) - 1,
+                neighbor_count=len(indices),
+            )
+            update_response = self.llm_controller.llm.get_completion(update_prompt)
+            neighbor_updates = parse_update_neighbors(update_response, len(indices))
+            logger.debug("Neighbor updates: %s", neighbor_updates)
+            noteslist = list(self.memories.values())
+            notes_id = list(self.memories.keys())
+            for i in range(min(len(indices), len(neighbor_updates))):
+                upd = neighbor_updates[i]
+                memorytmp_idx = indices[i]
+                if memorytmp_idx >= len(noteslist):
+                    continue
+                notetmp = noteslist[memorytmp_idx]
+                if upd["tags"]:
+                    notetmp.tags = upd["tags"]
+                if upd["context"]:
+                    notetmp.context = upd["context"]
+                self.memories[notes_id[memorytmp_idx]] = notetmp
+        return True, note

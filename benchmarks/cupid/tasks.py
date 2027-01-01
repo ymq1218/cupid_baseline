@@ -37,45 +37,55 @@ def preference(raw):
     return parts[1].strip().splitlines()[0].strip()
 
 
+def prompt_task(client, query, context, name, check):
+    path = Path(__file__).parent / "evaluator" / "prompts" / "evaluation" / (name + ".yaml")
+    prompt = yaml.safe_load(path.read_text(encoding="utf-8"))
+    user = prompt["user_prompt"].format(interaction_log=context, curr_request=query)
+    return client.ask(name, prompt["system_prompt"], user, 8192, 0, check)
+
+
 def predict(client, query, memory):
     context = render(memory)
-
-    def task(name, check):
-        path = Path(__file__).parent / "evaluator" / "prompts" / "evaluation" / (name + ".yaml")
-        prompt = yaml.safe_load(path.read_text(encoding="utf-8"))
-        user = prompt["user_prompt"].format(interaction_log=context, curr_request=query)
-        return client.ask(name, prompt["system_prompt"], user, 8192, 0, check)
-
     return {
         "request": query,
-        "preference": task("preference_inferrer", preference),
-        "answer": task("response_generator", str.strip),
+        "preference": prompt_task(client, query, context, "preference_inferrer", preference),
+        "answer": prompt_task(client, query, context, "response_generator", str.strip),
     }
 
 
-def score(client, row, prediction):
+def score_preference(client, row, pref):
     token = transport.set(client)
     try:
-        pref = prediction["preference"]
         ref, gt = row["current_contextual_preference"], row["current_checklist"]
-        inferred = PreferenceDecomposer(model_name=client.model)(pref)
+        inferred = PreferenceDecomposer(model_name=client.model)(pref) if pref.strip() else []
 
         def match(items, target):
+            if not items or not target.strip():
+                return []
             matcher = PreferenceMatcher(model_name=client.model)
             matcher.entries = items
             return matcher(items, target)[0]
 
-        matches = {"infer_to_gt": match(inferred, ref), "gt_to_infer": match(gt, pref)}
+        return {
+            "groundtruth": {"preference": ref, "checklist": gt},
+            "inferred": {"preference": pref, "checklist": inferred},
+            "match": {"infer_to_gt": match(inferred, ref), "gt_to_infer": match(gt, pref)},
+        }
+    finally:
+        transport.reset(token)
+
+
+def score(client, row, prediction):
+    inference = score_preference(client, row, prediction["preference"])
+    token = transport.set(client)
+    try:
         answer = prediction["answer"]
         analysis, value = ResponseJudger(model_name=client.model)(
-            row["current_request"], answer, ref, gt
+            row["current_request"], answer, row["current_contextual_preference"],
+            row["current_checklist"]
         )
         return {
-            "inference": {
-                "groundtruth": {"preference": ref, "checklist": gt},
-                "inferred": {"preference": pref, "checklist": inferred},
-                "match": matches,
-            },
+            "inference": inference,
             "generation": {
                 "user_request": row["current_request"],
                 "ai_response": answer,

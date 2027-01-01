@@ -1,6 +1,8 @@
 # CUPID 基线实验
 
-当前组合为 MemoryOS × CUPID。记忆整理、偏好推断、回答生成和评分均使用 `gemini-3-flash-preview`。向量编码在本机使用 `all-MiniLM-L6-v2`。默认只跑首位用户的三个条件。
+[A-MEM × CUPID 全量偏好评测](cupid/README.md) 使用独立入口，支持逐题保存、向量缓存和断点续跑。
+
+以下为 MemoryOS × CUPID 的运行说明。记忆整理、偏好推断、回答生成和评分均使用 `gemini-3-flash-preview`。向量编码在本机使用 `all-MiniLM-L6-v2`。默认只跑首位用户的三个条件。
 
 ## 本机运行
 

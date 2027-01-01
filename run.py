@@ -12,6 +12,7 @@ import re
 from dotenv import load_dotenv
 from filelock import FileLock
 
+from core.confirm import confirm_full_run
 from core.client import Client, digest, read, save
 
 ROOT = Path(__file__).resolve().parent
@@ -145,6 +146,7 @@ def main():
         version=1,
     )
     root, out = output_paths(args, config)
+    confirm_full_run(args, config, rows, out, data)
     out.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
